@@ -239,9 +239,21 @@ Every route uses `lb://service-name`, so adding a second instance of any service
 - [x] Circuit breaker on doctor-service Feign call with `getDoctorFallback`
 - [x] Retry on patient-service Feign call with attempt logging via Resilience4j DEBUG logs
 - [x] Bulkhead isolating concurrent doctor-service calls
-- [ ] JWT filter — Phase 7
-- [ ] Redis rate limiter — Phase 6 (infra) + Phase 7 (key resolver)
+- [x] JWT filter rejecting unauthenticated requests at the gateway with 401
+- [x] Redis-backed rate limiter on the booking route, keyed per-user (falls back to IP)
+- [x] `POST /auth/login` issues HS256 JWTs (Phase 3 stub — Phase 7 wires real user store)
 - [x] All services expose `/actuator/health` (with breaker status on appointment-service)
+
+### JWT + rate limiter wiring
+
+`JwtAuthenticationFilter` is a `GlobalFilter` (order = -100, runs before the rate limiter):
+1. Path on the whitelist (`/auth/`, `/actuator/`, `/fallback/`) → forwarded with no token check.
+2. Otherwise: requires `Authorization: Bearer <token>`. Missing or invalid → **401**, downstream is never reached.
+3. Valid token → adds `X-User-Id` and `X-User-Role` headers to the forwarded request. Downstream services trust those headers (per the spec's design).
+
+`AuthController` (`POST /auth/login`) signs a JWT for any submitted username — exists so the filter can be exercised end-to-end without a real auth-service. JWT secret in `api-gateway/application.yml#jwt.secret`; move to config-server / vault for prod.
+
+`RateLimiterConfig.userKeyResolver()` returns `user:<X-User-Id>` for authenticated requests, `ip:<remote-ip>` otherwise. The `appointment-service` route uses `RequestRateLimiter` with `replenishRate=10`, `burstCapacity=20`, backed by Redis. Without Redis the rate-limited route 500s; the rest of the gateway is unaffected.
 
 ---
 

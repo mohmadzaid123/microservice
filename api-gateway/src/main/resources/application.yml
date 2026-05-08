@@ -4,6 +4,13 @@ server:
 spring:
   application:
     name: api-gateway
+
+  # Redis backs the gateway's rate limiter.
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
   cloud:
     gateway:
       routes:
@@ -36,6 +43,13 @@ spring:
               args:
                 name: appointmentServiceCB
                 fallbackUri: forward:/fallback/appointments
+            # Per-user rate limiting on the booking path. KeyResolver reads
+            # X-User-Id (set by JwtAuthenticationFilter after token validation).
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 10
+                redis-rate-limiter.burstCapacity: 20
+                key-resolver: "#{@userKeyResolver}"
 
         - id: prescription-service
           uri: lb://prescription-service
@@ -74,6 +88,12 @@ resilience4j:
     instances:
       doctorServiceCB:
         timeout-duration: 3s
+
+# JWT signing key — HS256 needs at least 256 bits = 32 bytes.
+# Phase 7 should move this into config-server / vault.
+jwt:
+  secret: "phase3-development-secret-key-change-me-for-prod-must-be-256-bits"
+  expiration-seconds: 3600
 
 management:
   endpoints:

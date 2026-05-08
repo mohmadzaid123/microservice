@@ -340,8 +340,13 @@ The browser has the SSE tab open; the `Sinks.Many` is hot and multicast. If 10,0
 ### Phase 5 deliverables checklist
 - [x] notification-service on WebFlux with no blocking servlets in the request path
 - [x] SSE endpoint `/api/notifications/stream/appointments`
-- [x] All 9 Reactor operators present with explanatory comments
-- [ ] StepVerifier + WebTestClient tests — scaffolded by `reactor-test`, not yet authored
+- [x] All 9 Reactor operators present with explanatory comments — operators now live in `NotificationService`, controller delegates
+- [x] **StepVerifier tests** for the reactive service ([NotificationServiceTest](notification-service/src/test/java/org/exalt/notification/service/NotificationServiceTest.java)) — covers `toPayload`, `stream` filtering, `snapshot`. 6 tests pass.
+- [x] **WebTestClient tests** for reactive endpoints ([NotificationControllerTest](notification-service/src/test/java/org/exalt/notification/controller/NotificationControllerTest.java)) — covers `/health`, `/demo`, `/recent`. 3 tests pass.
+
+### Architectural note: blocking-vs-reactive boundary
+
+The Kafka listener (`AppointmentEventListener`) runs on Spring Kafka's blocking thread pool — `spring-kafka` is not reactive. The reactive boundary is the `Sinks.Many.tryEmitNext()` call: from there on, everything (the SSE flux, the controller, the WebClient if we used one) is non-blocking. This is the standard pattern for bridging non-reactive infrastructure into a WebFlux app. A "fully reactive" alternative would use `reactor-kafka`, but that's heavier than this project needs and not what the spec asks for.
 
 ---
 

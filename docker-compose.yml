@@ -1,0 +1,208 @@
+# Single command brings the whole healthcare system up:
+#   docker-compose up --build
+#
+# Networking: every service on hospital-net. References are by service
+# name (mysql:3306, kafka:9092, ...). The only port published to the host
+# is api-gateway:8080 — internal services are unreachable from outside.
+
+services:
+  # ─── Infrastructure ──────────────────────────────────────────────────
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: '0000'
+      MYSQL_DATABASE: hospital_db
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p0000"]
+      interval: 10s
+      retries: 10
+      start_period: 20s
+    networks: [ hospital-net ]
+
+  mongo:
+    image: mongo:7
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      retries: 10
+    networks: [ hospital-net ]
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks: [ hospital-net ]
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      retries: 10
+      start_period: 30s
+    networks: [ hospital-net ]
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      retries: 10
+    networks: [ hospital-net ]
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      retries: 5
+    networks: [ hospital-net ]
+
+  # ─── Observability ───────────────────────────────────────────────────
+  zipkin:
+    image: openzipkin/zipkin
+    ports: [ "9411:9411" ]   # exposed so devs can browse the UI
+    networks: [ hospital-net ]
+
+  loki:
+    image: grafana/loki:2.9.0
+    command: -config.file=/etc/loki/local-config.yaml
+    ports: [ "3100:3100" ]
+    networks: [ hospital-net ]
+
+  grafana:
+    image: grafana/grafana:10.4.0
+    ports: [ "3000:3000" ]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    depends_on: [ loki ]
+    networks: [ hospital-net ]
+
+  # ─── Spring Cloud platform ───────────────────────────────────────────
+  config-server:
+    build:
+      context: .
+      dockerfile: config-server/Dockerfile
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8888/actuator/health"]
+      interval: 10s
+      retries: 15
+      start_period: 30s
+    networks: [ hospital-net ]
+
+  discovery-server:
+    build:
+      context: .
+      dockerfile: discovery-server/Dockerfile
+    depends_on:
+      config-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8761/actuator/health"]
+      interval: 10s
+      retries: 15
+      start_period: 30s
+    networks: [ hospital-net ]
+
+  # ─── Business services ───────────────────────────────────────────────
+  patient-service:
+    build:
+      context: .
+      dockerfile: patient-service/Dockerfile
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+    depends_on:
+      mysql:           { condition: service_healthy }
+      discovery-server: { condition: service_healthy }
+      config-server:   { condition: service_healthy }
+    networks: [ hospital-net ]
+
+  doctor-service:
+    build:
+      context: .
+      dockerfile: doctor-service/Dockerfile
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+    depends_on:
+      mysql:           { condition: service_healthy }
+      discovery-server: { condition: service_healthy }
+      config-server:   { condition: service_healthy }
+    networks: [ hospital-net ]
+
+  appointment-service:
+    build:
+      context: .
+      dockerfile: appointment-service/Dockerfile
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+    depends_on:
+      mysql:           { condition: service_healthy }
+      kafka:           { condition: service_healthy }
+      discovery-server: { condition: service_healthy }
+      config-server:   { condition: service_healthy }
+    networks: [ hospital-net ]
+
+  prescription-service:
+    build:
+      context: .
+      dockerfile: prescription-service/Dockerfile
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+    depends_on:
+      mongo:           { condition: service_healthy }
+      kafka:           { condition: service_healthy }
+      discovery-server: { condition: service_healthy }
+      config-server:   { condition: service_healthy }
+    networks: [ hospital-net ]
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+    depends_on:
+      kafka:           { condition: service_healthy }
+      rabbitmq:        { condition: service_healthy }
+      discovery-server: { condition: service_healthy }
+      config-server:   { condition: service_healthy }
+    networks: [ hospital-net ]
+
+  # ─── Public entry point — only port mapped to the host ──────────────
+  api-gateway:
+    build:
+      context: .
+      dockerfile: api-gateway/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+    depends_on:
+      discovery-server: { condition: service_healthy }
+      redis:           { condition: service_healthy }
+    networks: [ hospital-net ]
+
+volumes:
+  mysql-data:
+  mongo-data:
+
+networks:
+  hospital-net:
+    driver: bridge

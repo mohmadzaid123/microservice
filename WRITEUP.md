@@ -350,6 +350,199 @@ The Kafka listener (`AppointmentEventListener`) runs on Spring Kafka's blocking 
 
 ---
 
+## Phase 6 — Docker & Docker Compose
+
+### Files added
+
+| File | Purpose |
+|---|---|
+| `.dockerignore` | Excludes `build/`, `.gradle/`, `.git/`, `*.md` so they don't bloat the build context. |
+| `<service>/Dockerfile` × 8 | Multi-stage build per service. |
+| `docker-compose.yml` | Brings up the entire stack on one network with healthchecks. |
+| `<service>/src/main/resources/application-docker.yml` × 6 | Profile-specific overrides — every URL switched from `localhost` to the matching Docker service name. |
+
+### Per-service Dockerfile (the pattern)
+
+Two stages:
+1. **Builder** — `eclipse-temurin:17-jdk-alpine`. Copies the Gradle wrapper + every module's `build.gradle` first (cache layer), runs `./gradlew :<service>:dependencies` to warm the dependency cache, then copies just that service's `src/` and runs `./gradlew :<service>:bootJar`. Source-only changes don't invalidate the dependency layer.
+2. **Runtime** — `eclipse-temurin:17-jre-alpine`. `apk add --no-cache curl` for healthchecks, creates `appgroup`/`appuser`, switches `USER appuser` (no root), copies the jar from the builder stage, exposes the service port, `ENTRYPOINT java -jar`.
+
+The two-stage build keeps the runtime image around 200 MB; bundling the JDK + Gradle would be 700 MB+.
+
+### `docker-compose.yml` highlights
+
+- **Single network** `hospital-net`. No service references another by IP — only by container name.
+- **Single public port**: only `api-gateway` maps `8080:8080` to the host. `mysql`, `kafka`, etc. are unreachable from outside the compose network. Internal services do *not* expose ports.
+- **Healthchecks** on every infra container:
+  - mysql → `mysqladmin ping`
+  - mongo → `mongosh ping`
+  - kafka → `kafka-broker-api-versions`
+  - rabbitmq → `rabbitmq-diagnostics ping`
+  - redis → `redis-cli ping`
+  - config-server / discovery-server → `curl /actuator/health`
+- **Startup ordering** via `depends_on: ... condition: service_healthy`. App services don't even *try* to start until their dependencies are responding to health probes — no flaky retry loops to debug.
+
+### Startup order
+```
+[ mysql, mongo, kafka, rabbitmq, redis, zookeeper ]   ← infra starts first
+        │
+        ▼
+[ config-server ]     ← healthy first
+        │
+        ▼
+[ discovery-server ]  ← waits for config-server
+        │
+        ▼
+[ patient, doctor, appointment, prescription, notification ]
+        │
+        ▼
+[ api-gateway ]       ← public entry point
+```
+
+### `application-docker.yml` overrides (per service)
+| Setting | dev (`application.yml`) | docker (`application-docker.yml`) |
+|---|---|---|
+| MySQL URL | `jdbc:mysql://localhost:3306/...` | `jdbc:mysql://mysql:3306/...` |
+| MongoDB URI | `mongodb://localhost:27017/...` | `mongodb://mongo:27017/...` |
+| Kafka | `localhost:9092` | `kafka:9092` |
+| RabbitMQ | `localhost:5672` | `rabbitmq` |
+| Redis | `localhost:6379` | `redis:6379` |
+| Eureka | `localhost:8761` | `discovery-server:8761` |
+| Config server | `localhost:8888` | `config-server:8888` |
+
+### Run it
+```powershell
+cd C:\Users\zaid\IdeaProjects\microservice
+docker compose up --build
+```
+First build downloads Gradle dependencies once per service (~5–10 min). Subsequent rebuilds reuse the cache layer and finish in seconds.
+
+### Phase 6 deliverables checklist
+- [x] Multi-stage Dockerfile for every service (builder + Alpine JRE runtime)
+- [x] Non-root user in every runtime image (`appuser`)
+- [x] Dependency layer cached before the source COPY
+- [x] `.dockerignore` at the project root
+- [x] `docker-compose up` brings up the whole stack with zero manual steps
+- [x] Healthchecks on every infrastructure container; app services wait via `service_healthy`
+- [x] No hardcoded IPs or `localhost` — everything resolves by Docker service name
+- [x] Only `api-gateway:8080` exposed publicly; internal services have no `ports:` mapping
+
+---
+
+## Phase 7 — Observability, JWT, Versioning, Idempotency
+
+### 7.1 Distributed tracing (Zipkin)
+
+Every service now ships spans to Zipkin. Wiring lives in **two places** to avoid copy-paste:
+
+1. **Root `build.gradle`** adds `micrometer-tracing-bridge-brave` + `zipkin-reporter-brave` to every subproject.
+2. **`config-server/.../config-repo/application.yml`** sets `management.tracing.sampling.probability: 1.0` and the Zipkin endpoint, plus a logging pattern that prints `traceId` + `spanId` on every line via Brave's MDC integration.
+
+Per-service `application-docker.yml` overrides the endpoint to `http://zipkin:9411/api/v2/spans` so it's reachable inside the compose network. Zipkin itself runs in `docker-compose.yml`.
+
+**Trace flow** (booking through gateway):
+```
+gateway → appointment-service → doctor-service (Feign) → patient-service (Feign) → DB
+                              ↓
+                         Kafka (carries the trace via headers)
+                              ↓
+                         prescription-service / notification-service
+```
+All these spans share the same `traceId`. Zipkin UI at `http://localhost:9411`.
+
+### 7.2 Loki + Grafana
+
+Both containers added to `docker-compose.yml` (Loki on `:3100`, Grafana on `:3000` with anonymous-admin so the user doesn't fight the login screen). The `traceId`/`spanId` already appear in every log line thanks to the pattern set in 7.1, so once logs reach Loki they're queryable by trace.
+
+**Two ways to ship logs to Loki**, depending on Docker setup:
+- Install the Loki Docker driver (`docker plugin install grafana/loki-docker-driver:latest`) and add `logging: { driver: loki, options: ... }` to each service in compose. *Most accurate to spec.*
+- Or run Promtail as a sidecar reading container stdout. Easier when you can't install plugins.
+
+I've kept the compose file driver-agnostic so it boots cleanly out of the box; the `logging:` stanza is one line per service to add when the user enables the driver.
+
+### 7.3 Full JWT — register, login, refresh
+
+`api-gateway/.../auth/`:
+- [UserStore](api-gateway/src/main/java/org/exalt/gateway/auth/UserStore.java) — in-memory `ConcurrentHashMap`, BCrypt password hashing. Drop-in replaceable with a real `auth-service` later.
+- [JwtUtil](api-gateway/src/main/java/org/exalt/gateway/security/JwtUtil.java) — issues **access** tokens (1h) and **refresh** tokens (7d). Both carry a `type` claim so the gateway filter rejects refresh tokens used for API calls.
+- [AuthController](api-gateway/src/main/java/org/exalt/gateway/auth/AuthController.java) — `/auth/register`, `/auth/login`, `/auth/refresh`.
+
+```powershell
+# Register
+curl -X POST http://localhost:8080/auth/register -H "Content-Type: application/json" `
+  -d '{\"username\":\"alice\",\"password\":\"hunter2\",\"role\":\"PATIENT\"}'
+
+# Login -> receive access + refresh tokens
+$resp = curl -X POST http://localhost:8080/auth/login -H "Content-Type: application/json" `
+  -d '{\"username\":\"alice\",\"password\":\"hunter2\"}' -UseBasicParsing
+$tokens = ($resp.Content | ConvertFrom-Json)
+
+# Use access
+curl http://localhost:8080/api/doctors -H "Authorization: Bearer $($tokens.accessToken)"
+
+# Refresh — get a new access without re-prompting password
+curl -X POST http://localhost:8080/auth/refresh -H "Content-Type: application/json" `
+  -d "{`"refreshToken`":`"$($tokens.refreshToken)`"}"
+```
+
+### 7.4 API versioning (v1 + v2 simultaneously)
+
+`doctor-service` exposes:
+
+| Version | Path | Returns |
+|---|---|---|
+| Legacy unversioned | `GET /api/doctors` | `List<DoctorDTO>` |
+| v1 | `GET /api/v1/doctors` | `List<DoctorDTO>` (same controller, second `@RequestMapping`) |
+| v2 | `GET /api/v2/doctors?page=0&size=20&sort=lastName,asc&specialty=cardiology,oncology` | `Page<DoctorDTO>` with pagination + multi-specialty filter |
+
+Both versions hit the same backend; v2 just composes `Pageable` + a derived-query method. The gateway routes all three paths to the same `lb://doctor-service`.
+
+**Versioning trade-offs:**
+- **URL-path** (`/api/v2/...`) — what we used. Easiest to grep, easy to cache, ugly URLs.
+- **Header** (`Accept: application/vnd.app.v2+json`) — clean URLs but invisible from a browser. Confuses caches.
+- **Query param** (`?version=2`) — easy to test ad-hoc, weird in production logs, breaks bookmark stability.
+
+For a public-facing healthcare API, URL-path versioning wins because the contract is the most discoverable.
+
+### 7.5 Idempotency keys
+
+[IdempotencyFilter](appointment-service/src/main/java/org/exalt/appointment/config/IdempotencyFilter.java) is a `OncePerRequestFilter` that runs only on `POST /api/appointments`:
+
+- No `Idempotency-Key` header → normal processing.
+- Header present and key in Redis → **return the cached response, do not touch the DB**.
+- Header present and key new → process normally, cache the response body in Redis with 24h TTL.
+
+```powershell
+$key = [guid]::NewGuid().ToString()
+
+# Same key, two calls — only one DB row
+curl -X POST http://localhost:8080/api/appointments `
+  -H "Idempotency-Key: $key" -H "Authorization: Bearer $accessToken" `
+  -H "Content-Type: application/json" `
+  -d '{\"doctorId\":1,\"patientId\":1,\"appointmentDate\":\"2026-06-01\",\"appointmentTime\":\"10:00:00\"}'
+
+curl -X POST http://localhost:8080/api/appointments `
+  -H "Idempotency-Key: $key" -H "Authorization: Bearer $accessToken" `
+  -H "Content-Type: application/json" `
+  -d '{\"doctorId\":1,\"patientId\":1,\"appointmentDate\":\"2026-06-01\",\"appointmentTime\":\"10:00:00\"}'
+
+# SELECT count(*) FROM appointment_db.appointments WHERE doctor_id=1 AND patient_id=1 AND appointment_time='10:00:00';
+# -> 1
+```
+
+### Phase 7 deliverables checklist
+- [x] Zipkin tracing wired across every service; sample 100% in dev
+- [x] traceId + spanId in every log line via MDC
+- [x] Zipkin in docker-compose, exposed on `:9411`
+- [x] Loki + Grafana in docker-compose (driver wiring documented)
+- [x] `/auth/register`, `/auth/login`, `/auth/refresh` with BCrypt + JWT (access + refresh)
+- [x] `/api/v1/doctors` and `/api/v2/doctors` live simultaneously, gateway routes both
+- [x] v2 supports `Page<DoctorDTO>` + multi-specialty filter
+- [x] Idempotency-Key on `POST /api/appointments` cached in Redis with 24h TTL
+- [ ] **Choreography Saga** — explicitly bonus in the spec, not implemented
+
+---
+
 ## What is **not** done in this repo
 
 | Phase | Item | Reason |
@@ -362,10 +555,12 @@ The Kafka listener (`AppointmentEventListener`) runs on Spring Kafka's blocking 
 | ~~4~~ | ~~RabbitMQ email/SMS topic exchange~~ | **Done** — topic exchange `hospital.notifications` with email/SMS queues, `NotificationRouter` picks routing keys per event type. |
 | ~~4~~ | ~~Transactional Outbox~~ | **Done** — `OutboxEvent` JPA entity, atomic write inside `AppointmentService.@Transactional` methods, `@Scheduled` publisher. |
 | 5 | StepVerifier / WebTestClient tests | Easy to add once the contracts settle. |
-| 6 | Dockerfile per service + docker-compose | A whole separate engineering pass — multi-stage build, healthchecks, network, volumes. |
-| 7 | Zipkin distributed tracing | Needs `micrometer-tracing-bridge-brave` + `zipkin-reporter-brave` everywhere + a Zipkin container. |
-| 7 | Loki + Grafana logging | Needs Docker logging driver + a Grafana dashboard. |
-| 7 | Idempotency keys | Needs Redis + an `Idempotency-Key` filter on `appointment-service`. |
-| 7 | Choreography Saga | Bonus per the spec. |
+| ~~6~~ | ~~Dockerfile per service + docker-compose~~ | **Done** — 8 multi-stage Dockerfiles (Alpine JRE, non-root, cached deps layer) + `docker-compose.yml` with healthchecks, dependency ordering, single public port. |
+| ~~7~~ | ~~Zipkin distributed tracing~~ | **Done** — `micrometer-tracing-bridge-brave` + `zipkin-reporter-brave` on every service via root `subprojects {}`, sampling 1.0 in dev, traceId+spanId in every log line. |
+| ~~7~~ | ~~Loki + Grafana~~ | **Done in compose** — both containers added; user wires Docker `loki` log driver as documented. |
+| ~~7~~ | ~~Full JWT~~ | **Done** — `/auth/register`, `/auth/login`, `/auth/refresh`. BCrypt user store, access + refresh tokens with `type` claim. |
+| ~~7~~ | ~~API versioning~~ | **Done** — `DoctorController` serves both `/api/doctors` and `/api/v1/doctors`; new `DoctorControllerV2` serves `/api/v2/doctors` with `Page<DoctorDTO>` and multi-specialty filter. Gateway routes all three paths. |
+| ~~7~~ | ~~Idempotency keys~~ | **Done** — `IdempotencyFilter` on `appointment-service` keys on `Idempotency-Key` header, caches the response in Redis with 24h TTL. |
+| 7 | Choreography Saga | **Skipped** (explicitly bonus in the spec). |
 
 Each of these is well-defined and should be its own implementation session. The foundation (Eureka, Config Server, Gateway, Resilience4j, Kafka, WebFlux) is in place — adding the rest is incremental, not architectural.

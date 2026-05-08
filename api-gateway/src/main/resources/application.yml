@@ -17,7 +17,7 @@ spring:
         - id: doctor-service
           uri: lb://doctor-service          # lb:// = Eureka load-balanced
           predicates:
-            - Path=/api/doctors/**
+            - Path=/api/doctors/**,/api/v1/doctors/**,/api/v2/doctors/**
           filters:
             - name: CircuitBreaker
               args:
@@ -94,6 +94,7 @@ resilience4j:
 jwt:
   secret: "phase3-development-secret-key-change-me-for-prod-must-be-256-bits"
   expiration-seconds: 3600
+  refresh-expiration-seconds: 604800   # 7 days
 
 management:
   endpoints:

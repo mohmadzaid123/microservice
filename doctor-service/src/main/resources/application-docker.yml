@@ -1,0 +1,15 @@
+spring:
+  config:
+    import: "optional:configserver:http://config-server:8888"
+  datasource:
+    url: jdbc:mysql://mysql:3306/doctor_db?createDatabaseIfNotExist=true
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://discovery-server:8761/eureka/
+
+management:
+  zipkin:
+    tracing:
+      endpoint: http://zipkin:9411/api/v2/spans

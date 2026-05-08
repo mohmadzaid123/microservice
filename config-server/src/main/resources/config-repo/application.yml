@@ -10,7 +10,18 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,refresh,metrics
+        include: health,info,refresh,metrics,prometheus
   endpoint:
     health:
       show-details: always
+  tracing:
+    sampling:
+      probability: 1.0     # dev: trace everything. Lower in prod (~0.1).
+  zipkin:
+    tracing:
+      endpoint: http://localhost:9411/api/v2/spans
+
+# Phase 7: traceId + spanId on every log line via Brave's MDC integration.
+logging:
+  pattern:
+    level: "%5p [%X{traceId:-},%X{spanId:-}]"

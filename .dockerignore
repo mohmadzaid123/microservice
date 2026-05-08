@@ -1,0 +1,12 @@
+**/build/
+**/.gradle/
+**/.idea/
+**/out/
+.git/
+.gitattributes
+.gitignore
+*.md
+HELP.md
+WRITEUP.md
+**/Dockerfile
+.dockerignore

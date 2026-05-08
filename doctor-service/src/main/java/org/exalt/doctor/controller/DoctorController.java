@@ -18,7 +18,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 
 @RestController
-@RequestMapping("/api/doctors")
+@RequestMapping({"/api/doctors", "/api/v1/doctors"})   // v1 and the legacy unversioned path point at the same controller
 @RequiredArgsConstructor
 public class DoctorController {
 

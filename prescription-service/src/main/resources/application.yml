@@ -1,0 +1,43 @@
+server:
+  port: 8084
+
+spring:
+  application:
+    name: prescription-service
+  config:
+    import: "optional:configserver:http://localhost:8888"
+  data:
+    mongodb:
+      uri: mongodb://localhost:27017/prescription_db
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka/
+  instance:
+    prefer-ip-address: true
+
+# Kafka consumer — at-least-once with manual offset commit. The listener is
+# idempotent (skip if a skeleton already exists) so a redelivery is safe.
+spring.kafka:
+  bootstrap-servers: localhost:9092
+  consumer:
+    group-id: prescription-group
+    key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+    properties:
+      spring.json.trusted.packages: '*'
+      spring.json.value.default.type: org.exalt.prescription.event.AppointmentEvent
+    enable-auto-commit: false
+  listener:
+    ack-mode: record
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,refresh
+
+logging:
+  level:
+    org.exalt.prescription: INFO

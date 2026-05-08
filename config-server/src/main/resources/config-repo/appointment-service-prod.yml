@@ -1,0 +1,21 @@
+# prod profile: real MySQL, INFO logs, JPA second-level cache enabled.
+spring:
+  datasource:
+    url: jdbc:mysql://localhost:3306/appointment_db?createDatabaseIfNotExist=true
+    username: root
+    password: '0000'
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  jpa:
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate:
+        cache:
+          use_second_level_cache: true
+
+logging:
+  level:
+    org.exalt.appointment: INFO
+
+hospital:
+  greeting: "Hello from config-server (prod profile)"

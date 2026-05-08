@@ -1,0 +1,19 @@
+# dev profile: H2 in-memory DB, DEBUG logs, caching disabled.
+spring:
+  datasource:
+    url: jdbc:h2:mem:appointment_db;DB_CLOSE_DELAY=-1;MODE=MySQL
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ''
+  jpa:
+    database-platform: org.hibernate.dialect.H2Dialect
+    hibernate:
+      ddl-auto: create-drop
+
+logging:
+  level:
+    org.exalt.appointment: DEBUG
+    org.springframework.cloud.openfeign: DEBUG
+
+hospital:
+  greeting: "Hello from config-server (dev profile)"

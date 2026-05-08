@@ -1,0 +1,12 @@
+// Phase 5: webflux replaces web. notification-service is I/O-bound (events,
+// emails, SSE) — a natural fit for reactive.
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-webflux'
+    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+    implementation 'org.springframework.cloud:spring-cloud-starter-netflix-eureka-client'
+    implementation 'org.springframework.cloud:spring-cloud-starter-config'
+    implementation 'org.springframework.cloud:spring-cloud-starter-bootstrap'
+    implementation 'org.springframework.kafka:spring-kafka'
+
+    testImplementation 'io.projectreactor:reactor-test'
+}

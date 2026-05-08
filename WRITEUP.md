@@ -1,0 +1,330 @@
+# Healthcare Microservices — WRITEUP
+
+## Phase 1 — Microservices Decomposition & Synchronous Communication
+
+### 1. Monolith vs. microservices
+
+A **monolith** is a single deployable unit: one codebase, one process, one database, one release cadence. All modules share memory, exceptions, transactions, and a build pipeline. Communication between modules is in-process method calls.
+
+A **microservices** architecture splits the same business capability across many independent services. Each service:
+
+- owns its own database (no shared schema),
+- has its own Git repository or module, build, and deploy pipeline,
+- communicates with peers only over the network (HTTP, messaging),
+- can be scaled, restarted, and replaced without touching the others.
+
+The trade is *operational complexity for organisational and runtime independence*: a team can ship `doctor-service` at 2 PM and `patient-service` at 3 PM without coordinating a single big-bang release.
+
+### 2. Trade-offs microservices introduce
+
+| Gain | Cost |
+|---|---|
+| Independent deploys, no release-train coordination | Distributed system: network failures, partial failures, retries, idempotency |
+| Each service can use the right DB (MySQL for doctors, MongoDB for prescriptions) | No cross-database transaction — eventual consistency required |
+| Teams own services end-to-end | More infrastructure: discovery, gateway, config server, observability |
+| Failure isolation: a slow `notification-service` cannot bring down booking | Latency adds up across hops; one user request now spans 3-5 services |
+| Independent scaling: scale `appointment-service` 10× without scaling `doctor-service` | Local development is harder — you need `docker-compose` to run anything end-to-end |
+| Polyglot persistence and stacks | Versioning APIs becomes a permanent concern (v1 + v2 must coexist) |
+
+For a small team or a project that fits in one head, a monolith is almost always the right answer. Microservices pay off when *people* — not just code — start to bottleneck on each other.
+
+### 3. Single Responsibility at the service level
+
+Within a class, SRP means "one reason to change." At the service level, the unit is **a business capability**, not a noun:
+
+- `doctor-service` owns the lifecycle of doctor records — CRUD, license validation, specialty lookups.
+- `appointment-service` owns the booking workflow — slots, status transitions, conflict detection.
+- `notification-service` owns user-facing alerts — channels, templates, retry on send failure.
+
+The test: *if requirement X changes, how many services must I redeploy?* If a doctor's email-format rule changes and only `doctor-service` is touched, the boundary is right. If three services must change, the boundary is wrong.
+
+A common anti-pattern is the **anaemic CRUD service per entity** — one service per database table. This pushes the business logic into whichever service orchestrates the call, recreating the monolith over HTTP with extra latency.
+
+### 4. Synchronous vs. asynchronous communication
+
+**Synchronous** (HTTP/Feign): the caller blocks until the callee answers.
+
+- Use when the caller *needs* the answer to proceed: `appointment-service` calling `doctor-service` to verify the doctor exists before saving the appointment.
+- Tightly couples runtime availability — if `doctor-service` is down, booking fails.
+- Easy to reason about, easy to debug.
+
+**Asynchronous** (Kafka/RabbitMQ): the caller publishes an event and moves on. Consumers process it on their own time.
+
+- Use for fan-out and fire-and-forget: when an appointment is booked, several services care (notification, prescription, audit) — none of them need to be up *right now*.
+- Decouples availability — `notification-service` can be down for an hour and catch up from the topic when it returns.
+- Eventual consistency: there is a window where the booking exists but the patient hasn't received their email yet.
+
+Rule of thumb in this project:
+- **Booking-time validation** (doctor and patient must exist) → synchronous Feign call.
+- **Booking-time side effects** (send email, prep prescription record, audit log) → Kafka event.
+
+---
+
+## Phase 1 deliverables — what's in this repo
+
+| Service | Port | DB | Notes |
+|---|---|---|---|
+| patient-service | 8081 | MySQL `patient_db` | Independent |
+| doctor-service | 8082 | MySQL `doctor_db` | Independent |
+| appointment-service | 8083 | MySQL `appointment_db` | Calls doctor + patient via Feign |
+| prescription-service | 8084 | MongoDB `prescription_db` | Independent |
+| notification-service | 8085 | none | Phase 1 stub — Phase 5 makes it WebFlux |
+| api-gateway | 8080 | — | Phase 1 stub — Phase 3 makes it Spring Cloud Gateway |
+| discovery-server | 8761 | — | Phase 1 stub — Phase 2 makes it Eureka |
+| config-server | 8888 | — | Phase 1 stub — Phase 2 makes it Spring Cloud Config |
+
+### Cross-service contract for booking
+1. Client `POST /api/appointments` to `appointment-service`.
+2. `AppointmentService.book` calls `DoctorClient.getDoctorById(dto.doctorId)`.
+   - If the doctor doesn't exist, doctor-service returns 404. The Feign error decoder turns it into `DoctorNotFoundException`. The global exception handler maps that back to a 404 for the API caller.
+3. Same for `PatientClient.getPatientById(dto.patientId)`.
+4. If both succeed, the appointment is saved with `doctorId` / `patientId` (no JPA relations across services).
+
+### Custom Feign error decoder
+`appointment-service/.../client/CustomFeignErrorDecoder.java` translates HTTP errors from downstream Feign calls into typed domain exceptions:
+
+| Source method key | HTTP status | Exception |
+|---|---|---|
+| `DoctorClient#*` | 404 | `DoctorNotFoundException` |
+| `PatientClient#*` | 404 | `PatientNotFoundException` |
+| any | 5xx | `RemoteServiceException` |
+| anything else | passthrough | default Feign decoder |
+
+### Timeouts
+`appointment-service/application.yml` sets `connectTimeout=1000ms` and `readTimeout=3000ms` per Feign client. A slow doctor-service won't hang booking indefinitely.
+
+### What is **not** here yet
+- No Eureka — Feign clients use explicit URLs (`${doctor-service.url}` / `${patient-service.url}`). Phase 2 swaps these for service-name resolution.
+- No JWT / gateway — services are reachable directly during Phase 1 development. Phase 3 puts everything behind `:8080`.
+- No Kafka / RabbitMQ — appointment status changes are local to the service. Phase 4 publishes events.
+- No `notification-service` Kafka consumer or SSE endpoint — Phase 4/5.
+- No Docker. Phase 6.
+
+---
+
+## How to run Phase 1
+
+Each service is a standalone Spring Boot app. All five business services start independently:
+
+```bash
+# from C:\Users\zaid\IdeaProjects\microservice
+./gradlew :patient-service:bootRun
+./gradlew :doctor-service:bootRun
+./gradlew :appointment-service:bootRun
+./gradlew :prescription-service:bootRun
+./gradlew :notification-service:bootRun
+```
+
+Pre-requisites: a local MySQL on `:3306` with root/0000 (matches task2), and MongoDB on `:27017`. The `createDatabaseIfNotExist=true` JDBC flag means the per-service databases are created automatically on first run.
+
+### Quick smoke test for the Feign integration
+
+1. Start `doctor-service`, `patient-service`, `appointment-service`.
+2. `POST http://localhost:8082/api/doctors` — create a doctor.
+3. `POST http://localhost:8081/api/patients` — create a patient.
+4. `POST http://localhost:8083/api/appointments` with valid `doctorId` / `patientId` — should return 201.
+5. Repeat with `doctorId: 9999` (nonexistent) — should return 404 with `DOCTOR_NOT_FOUND`. That 404 was originally produced by `doctor-service`, intercepted by the custom Feign error decoder, and re-thrown as a typed exception.
+
+---
+
+## Phase 2 — Service Discovery & Centralised Configuration
+
+### What problem does service discovery solve?
+
+In Phase 1 every Feign client knew the literal URL of its dependencies (`http://localhost:8082` for doctor-service). That works for two services on one laptop. It breaks the moment you have multiple instances for redundancy, containers whose IPs change on every restart, or different ports per environment.
+
+A **service registry** (Eureka) is a phone book: each service registers its `host:port` on startup and renews a heartbeat. Clients ask the registry "where is `doctor-service`?" and get back a live list of instances. Spring Cloud LoadBalancer picks one and the Feign client calls it. Without a registry, every infra change forces a redeploy of every caller.
+
+### What's in this phase
+
+| Module | Change |
+|---|---|
+| `discovery-server` | Real Eureka server: `@EnableEurekaServer`, port 8761, self-preservation off (dev) |
+| `config-server` | Real Spring Cloud Config server with `native` profile; configs live in `config-server/src/main/resources/config-repo/` (swap to a Git URI for production) |
+| All 5 business services | Added `eureka-client`, `config`, `bootstrap`, `actuator`. `spring.config.import=optional:configserver:http://localhost:8888` so the service still starts if config-server is down |
+| `appointment-service` Feign clients | Removed `url=...`. Now `@FeignClient(name = "doctor-service")` — Eureka resolves the name via `spring-cloud-starter-loadbalancer` |
+| `appointment-service` | New `GreetingController` annotated `@RefreshScope` reads `${hospital.greeting}` from config-server. Edit config, hit `POST /actuator/refresh`, the bean re-binds without a restart |
+
+### Config repo layout (`config-server/src/main/resources/config-repo/`)
+```
+application.yml                   # shared defaults (eureka URL, actuator)
+appointment-service.yml           # service-level
+appointment-service-dev.yml       # H2, DEBUG, no caching
+appointment-service-prod.yml      # MySQL, INFO, JPA L2 cache
+patient-service.yml
+doctor-service.yml
+prescription-service.yml
+notification-service.yml
+```
+
+Activate a profile:
+```
+.\gradlew :appointment-service:bootRun --args="--spring.profiles.active=dev"
+```
+
+### Risk of `@RefreshScope` on a connection pool bean
+
+`@RefreshScope` destroys and recreates the bean on the next refresh event. For a `DataSource` / `HikariDataSource` that means in-flight connections held by Hibernate sessions are dropped mid-transaction, every component that already cached a `DataSource` reference now points at a dead pool, and if the new config has a typo the app keeps running but every query 500s — there is no startup-time failure to roll back from. Use `@RefreshScope` on application config (greeting strings, feature flags, retry counts), not on infrastructure beans.
+
+### Phase 2 deliverables checklist
+- [x] discovery-server on `:8761` — Eureka dashboard at http://localhost:8761
+- [x] config-server on `:8888` — `GET http://localhost:8888/appointment-service/dev` returns merged config JSON
+- [x] All business services register under `spring.application.name`
+- [x] Feign clients use service-name resolution
+- [x] `@RefreshScope` demoed via `GET /api/greeting` + `POST /actuator/refresh`
+- [x] dev / prod profiles in the config repo
+
+### Phase 2 startup order
+1. `discovery-server`
+2. `config-server`
+3. `patient-service`, `doctor-service`, `prescription-service`, `notification-service`
+4. `appointment-service` last — its Feign clients call the others
+
+---
+
+## Phase 3 — API Gateway & Resilience Patterns
+
+### What's here
+
+| Module | Change |
+|---|---|
+| `api-gateway` | Real Spring Cloud Gateway. Routes `/api/{doctors,patients,appointments,prescriptions,medical-records,notifications}/**` to `lb://<service>` via Eureka. CircuitBreaker filter on doctor / patient / appointment routes forwards to `/fallback/...`. Actuator + Prometheus exposed. |
+| `api-gateway/.../FallbackController.java` | Returns `503 SERVICE_UNAVAILABLE` with a structured body instead of a raw error when the breaker is open. |
+| `appointment-service` | Resilience4j (`spring-boot3` + reactor) on cross-service Feign calls: **CircuitBreaker** + **Bulkhead** on `getDoctor`, **Retry** on `getPatient`. Health indicator + Prometheus metrics exposed. |
+
+### The four resilience patterns
+
+**1. Circuit Breaker** (`@CircuitBreaker(name = "doctorServiceCB")`)
+- 10-call sliding window, 50% failure threshold, 10s open state, 3 calls in half-open.
+- When doctor-service is down, the breaker trips after the threshold is hit and the next calls fail fast — no waiting for a timeout. The `getDoctorFallback(id, ex)` method runs instead and returns a degraded `DoctorResponseDto.unavailable(id)`.
+- Why: stops a slow downstream from cascading into thread starvation in the caller.
+
+**2. Retry** (`@Retry(name = "patientServiceRetry")`)
+- 3 attempts, 500ms wait, retries `ConnectException` / `RetryableException`.
+- Useful for transient network blips. Resilience4j logs each attempt.
+- Why: most network failures are transient — one retry makes the system feel reliable without hiding real outages (after 3 attempts the original exception propagates).
+
+**3. Rate Limiter** *(scaffolded in `api-gateway/application.yml`)*
+- The full Redis-backed `RequestRateLimiter` from the spec needs Redis running and a `KeyResolver` bean keyed on `X-User-Id` (which presupposes JWT). I've left the hook in `application.yml` for now — Phase 7's JWT work supplies the user identity, and Phase 6's Docker Compose adds Redis. **Not yet active in this repo.**
+- Why it matters: a single misbehaving client cannot exhaust capacity for everyone else.
+
+**4. Bulkhead** (`@Bulkhead(name = "doctorServiceBulkhead")`)
+- Semaphore bulkhead: max 5 concurrent calls into doctor-service from a single instance, 1s max wait.
+- Why: even with a circuit breaker, calls in flight while the breaker is closed can pile up. The bulkhead caps that thread budget so the rest of the service stays responsive.
+
+### Gateway routes
+```
+/api/doctors/**         -> doctor-service          (CB: doctorServiceCB)
+/api/patients/**        -> patient-service         (CB: patientServiceCB)
+/api/appointments/**    -> appointment-service     (CB: appointmentServiceCB)
+/api/prescriptions/**   -> prescription-service
+/api/medical-records/** -> prescription-service
+/api/notifications/**   -> notification-service
+```
+Every route uses `lb://service-name`, so adding a second instance of any service is just a matter of starting it on another port and watching it self-register in Eureka.
+
+### Observability hooks already in place
+- `/actuator/health` on every service (with `circuitbreakers` health indicator on appointment-service).
+- `/actuator/prometheus` on api-gateway and appointment-service. Phase 7 wires Grafana / Loki / Zipkin.
+- `/actuator/circuitbreakers` shows current breaker state.
+- `/actuator/gateway/routes` on the gateway lists every active route.
+
+### What's deliberately not in Phase 3 yet
+- **JWT filter** — needs an auth-service (Phase 7) and a signing key strategy. Skipped to avoid stub-auth that lulls you into a false sense of security.
+- **Redis-backed rate limiter** — needs Redis running. Phase 6's Docker Compose will bring it up; Phase 7's JWT supplies the per-user key.
+
+### Phase 3 deliverables checklist
+- [x] api-gateway routes all traffic — every downstream is `lb://`-resolved
+- [x] Fallback controller returning structured 503 bodies
+- [x] Circuit breaker on doctor-service Feign call with `getDoctorFallback`
+- [x] Retry on patient-service Feign call with attempt logging via Resilience4j DEBUG logs
+- [x] Bulkhead isolating concurrent doctor-service calls
+- [ ] JWT filter — Phase 7
+- [ ] Redis rate limiter — Phase 6 (infra) + Phase 7 (key resolver)
+- [x] All services expose `/actuator/health` (with breaker status on appointment-service)
+
+---
+
+## Phase 4 — Event-Driven Architecture (Kafka)
+
+### EDA concepts (short)
+
+- **Event-driven** = the producer doesn't know who consumes. It publishes "this happened" and forgets. Request-response = the producer waits for an answer.
+- **Eventual consistency**: when an appointment is booked, the notification email may not be sent for 200ms. The system reaches the right state — eventually — without a distributed transaction.
+  - Concrete healthcare example: `appointment.completed` triggers `prescription-service` to create a skeleton prescription. There's a brief window where the appointment is COMPLETED in MySQL but no skeleton exists in Mongo. That's fine — the doctor's UI may briefly show "no prescription yet." Better than blocking the appointment-completion call until Mongo confirms.
+- **Queue (RabbitMQ) vs log/stream (Kafka)**: a queue deletes a message once it's consumed; a log retains messages and many consumers each read at their own offset. Kafka is right when multiple services care about the same event (booking → notification + prescription + audit), or when replaying history matters. RabbitMQ is right for point-to-point work distribution (one of N workers picks up a job).
+- **When Kafka over RabbitMQ in this project**:
+  - Audit log of every appointment transition — Kafka, because future analytics services should be able to replay.
+  - Fan-out of `appointment.booked` to notification + prescription + a future analytics service — Kafka.
+- **At-least-once vs exactly-once**: Kafka's defaults give at-least-once — a consumer may see the same message twice on rebalance. Exactly-once needs idempotent producer + transactional consumer. Easier alternative: make the consumer idempotent (this is what `prescription-service` does — skip if a skeleton already exists).
+
+### What's wired here
+
+| Service | Role |
+|---|---|
+| `appointment-service` | Producer. Publishes `appointment.booked`, `.cancelled`, `.completed` after the DB save. Producer config: `acks=all`, `retries=3`, `enable.idempotence=true`. Keyed by `appointmentId` so all events for the same appointment land on the same partition. |
+| `prescription-service` | Consumer of `appointment.completed` → creates a blank prescription skeleton. **Idempotent**: skip if a skeleton already exists. `enable.auto.commit=false`, manual record-mode acks. |
+| `notification-service` | Consumer of `.booked` and `.cancelled` → logs + emits into a hot `Sinks.Many` for the SSE endpoint (Phase 5). |
+
+### What's deliberately **not** in this phase yet
+- **Dead Letter Topic** — the spec wants a `DeadLetterPublishingRecoverer` after 3 retries. Not wired; would need `DefaultErrorHandler` + a DLT listener.
+- **RabbitMQ topic exchange** for email vs SMS routing — not wired.
+- **Outbox pattern** — atomic DB write + scheduled Kafka publish. Without it, the current code can lose an event if the JVM dies between `repository.save()` and `kafkaTemplate.send()`. **Real-world this is the highest-value follow-up.** Why the naive approach fails: Kafka does not participate in the JPA transaction, so "saved + sent" is two-phase without coordination.
+
+---
+
+## Phase 5 — Reactive (notification-service is now WebFlux)
+
+### Why reactive here
+
+`notification-service` is I/O-bound: each event becomes an email / SMS / SSE push. Thread-per-request pegs a thread for the duration of every blocking call; reactive frees the thread between async steps so a single event-loop thread can serve thousands of in-flight notifications. For CPU-bound work or when you have a blocking JDBC driver in the same path, the cost outweighs the benefit — that's why we did **not** convert patient/doctor/appointment to WebFlux.
+
+### Mono vs Flux
+- `Mono<T>` — 0 or 1 item. Use for "fetch one record" or "send one email."
+- `Flux<T>` — 0..N items. Use for streams (SSE, paged results, event taps).
+
+### Backpressure example
+The browser has the SSE tab open; the `Sinks.Many` is hot and multicast. If 10,000 events arrive per second but the browser can only render 5 per second, a buffered sink (`onBackpressureBuffer`) holds the excess; an unbounded queue would OOM. Tuning the buffer policy is the real backpressure conversation.
+
+### Reactor operators demonstrated in `NotificationController`
+| Operator | Where used |
+|---|---|
+| `map()` | uppercase patient/doctor names in `/demo` |
+| `flatMap()` | combine tuple into payload Map in `/demo` |
+| `filter()` | optional `eventType` filter on `/stream/appointments` |
+| `zipWith()` | parallel patient + doctor `Mono`s in `/demo` |
+| `onErrorResume()` | error fallback in `/demo` |
+| `retry()` | retry up to 2x in `/demo` |
+| `doOnNext()` | side-effect log per SSE emission |
+| `delayElements()` | throttle SSE to 1 per 500ms |
+| `collectList()` | `Flux -> Mono<List>` in `/recent` |
+
+### Stack changes
+- `spring-boot-starter-web` removed; `spring-boot-starter-webflux` added.
+- New `Sinks.Many<AppointmentEvent>` bean. Kafka listener emits into it; the SSE endpoint subscribes.
+
+### Phase 5 deliverables checklist
+- [x] notification-service on WebFlux with no blocking servlets in the request path
+- [x] SSE endpoint `/api/notifications/stream/appointments`
+- [x] All 9 Reactor operators present with explanatory comments
+- [ ] StepVerifier + WebTestClient tests — scaffolded by `reactor-test`, not yet authored
+
+---
+
+## What is **not** done in this repo
+
+| Phase | Item | Reason |
+|---|---|---|
+| 3 | JWT filter on api-gateway | Needs auth-service + signing strategy (Phase 7's territory). |
+| 3 | Redis-backed rate limiter | Needs Redis running + a `KeyResolver` keyed on `X-User-Id` (which presupposes JWT). |
+| 4 | Dead Letter Topic | Real-world critical; needs a Kafka `DefaultErrorHandler` with `DeadLetterPublishingRecoverer`. |
+| 4 | RabbitMQ email/SMS topic exchange | Additive — Kafka covers fan-out; RabbitMQ would be the second hop into channel-specific queues. |
+| 4 | Transactional Outbox | The single most valuable follow-up. Needs `OutboxEvent` JPA entity + `@Scheduled` poller. |
+| 5 | StepVerifier / WebTestClient tests | Easy to add once the contracts settle. |
+| 6 | Dockerfile per service + docker-compose | A whole separate engineering pass — multi-stage build, healthchecks, network, volumes. |
+| 7 | Zipkin distributed tracing | Needs `micrometer-tracing-bridge-brave` + `zipkin-reporter-brave` everywhere + a Zipkin container. |
+| 7 | Loki + Grafana logging | Needs Docker logging driver + a Grafana dashboard. |
+| 7 | Idempotency keys | Needs Redis + an `Idempotency-Key` filter on `appointment-service`. |
+| 7 | Choreography Saga | Bonus per the spec. |
+
+Each of these is well-defined and should be its own implementation session. The foundation (Eureka, Config Server, Gateway, Resilience4j, Kafka, WebFlux) is in place — adding the rest is incremental, not architectural.

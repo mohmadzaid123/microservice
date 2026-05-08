@@ -1,0 +1,18 @@
+# Service-level defaults — used regardless of profile.
+spring:
+  cloud:
+    openfeign:
+      client:
+        config:
+          doctor-service:
+            connect-timeout: 1000
+            read-timeout: 3000
+          patient-service:
+            connect-timeout: 1000
+            read-timeout: 3000
+
+# A demo property the @RefreshScope showcase reads. Change this in the
+# config-repo, hit POST /actuator/refresh on appointment-service, and the
+# new value is picked up without restarting the JVM.
+hospital:
+  greeting: "Hello from config-server (default profile)"

@@ -1,0 +1,10 @@
+rootProject.name = 'microservice'
+
+include 'patient-service'
+include 'doctor-service'
+include 'appointment-service'
+include 'prescription-service'
+include 'notification-service'
+include 'api-gateway'
+include 'discovery-server'
+include 'config-server'

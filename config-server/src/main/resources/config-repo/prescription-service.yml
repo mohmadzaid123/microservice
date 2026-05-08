@@ -1,0 +1,2 @@
+hospital:
+  greeting: "Hello from config-server — prescription-service"

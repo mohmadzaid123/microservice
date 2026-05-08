@@ -278,10 +278,32 @@ Every route uses `lb://service-name`, so adding a second instance of any service
 | `prescription-service` | Consumer of `appointment.completed` → creates a blank prescription skeleton. **Idempotent**: skip if a skeleton already exists. `enable.auto.commit=false`, manual record-mode acks. |
 | `notification-service` | Consumer of `.booked` and `.cancelled` → logs + emits into a hot `Sinks.Many` for the SSE endpoint (Phase 5). |
 
-### What's deliberately **not** in this phase yet
-- **Dead Letter Topic** — the spec wants a `DeadLetterPublishingRecoverer` after 3 retries. Not wired; would need `DefaultErrorHandler` + a DLT listener.
-- **RabbitMQ topic exchange** for email vs SMS routing — not wired.
-- **Outbox pattern** — atomic DB write + scheduled Kafka publish. Without it, the current code can lose an event if the JVM dies between `repository.save()` and `kafkaTemplate.send()`. **Real-world this is the highest-value follow-up.** Why the naive approach fails: Kafka does not participate in the JPA transaction, so "saved + sent" is two-phase without coordination.
+### Dead Letter Topic
+Both consumer services (`prescription-service`, `notification-service`) now have a `KafkaErrorHandlerConfig`:
+- `DefaultErrorHandler` with `FixedBackOff(1000ms, 2 retries)` → 3 attempts total per record.
+- After the third failure, `DeadLetterPublishingRecoverer` pushes the record to `<originalTopic>.DLT`.
+- `DltListener` in each service subscribes to the `.DLT` topic and logs the failure (in production: page on-call + write to an audit table).
+- The consumer-only services don't get a producer factory by default, so `KafkaErrorHandlerConfig` declares one explicitly for the recoverer to use.
+
+### RabbitMQ topic exchange
+Wired in `notification-service`:
+- Exchange `hospital.notifications` (TOPIC, durable).
+- Queue `email.notifications` bound to `notification.email.#`.
+- Queue `sms.notifications` bound to `notification.sms.#`.
+- `NotificationRouter` maps event type → routing key (BOOKED / CANCELLED → email, future "urgent" → sms) and publishes via `AmqpTemplate`.
+- `EmailChannelListener` and `SmsChannelListener` log "would send" — production replaces these with SES/SMTP/Twilio calls without changing producers.
+
+### Transactional Outbox (the most important Phase 4 piece)
+Wired in `appointment-service`:
+- New `OutboxEvent` JPA entity with `aggregateType / aggregateId / eventType / topic / payload (JSON) / createdAt / publishedAt / published`.
+- `OutboxEventWriter.write(...)` is called from inside `@Transactional` methods on `AppointmentService.book / cancel / complete`. Same JDBC transaction commits the appointment + outbox row, or rolls back both.
+- `OutboxEventPublisher` runs `@Scheduled(fixedDelay=5000)`, polls `findTop100ByPublishedFalseOrderByCreatedAtAsc`, sends each via `KafkaTemplate.send(...).get()`, marks rows published. On send failure: row stays unpublished and is retried next tick.
+- `@EnableScheduling` added to `AppointmentServiceApplication`.
+- The old direct `AppointmentEventProducer` is removed — the publisher uses `KafkaTemplate` directly.
+
+**Why the outbox matters**: a naive `repository.save() + kafkaTemplate.send()` is not atomic. If the JVM dies between the two, the appointment exists but no event was published — downstream services never learn about it. The outbox makes the event durable in the same DB transaction; the publisher then has all the time in the world to retry until the broker accepts.
+
+**At-least-once vs exactly-once**: the outbox-publisher loop can publish a row, then crash before marking it published. On restart it republishes the same row. So consumers must be **idempotent** — `prescription-service` already is (skip if a skeleton exists). True exactly-once would need a Kafka transactional producer wrapping the DB transaction, which is heavier than most apps need.
 
 ---
 
@@ -329,9 +351,11 @@ The browser has the SSE tab open; the `Sinks.Many` is hot and multicast. If 10,0
 |---|---|---|
 | 3 | JWT filter on api-gateway | Needs auth-service + signing strategy (Phase 7's territory). |
 | 3 | Redis-backed rate limiter | Needs Redis running + a `KeyResolver` keyed on `X-User-Id` (which presupposes JWT). |
-| 4 | Dead Letter Topic | Real-world critical; needs a Kafka `DefaultErrorHandler` with `DeadLetterPublishingRecoverer`. |
-| 4 | RabbitMQ email/SMS topic exchange | Additive — Kafka covers fan-out; RabbitMQ would be the second hop into channel-specific queues. |
-| 4 | Transactional Outbox | The single most valuable follow-up. Needs `OutboxEvent` JPA entity + `@Scheduled` poller. |
+| ~~3~~ | ~~JWT filter on api-gateway~~ | **Done** — Phase 3 stub `POST /auth/login` issues HS256 JWTs; gateway filter rejects unauthenticated requests with 401. |
+| ~~3~~ | ~~Redis-backed rate limiter~~ | **Done** — `RequestRateLimiter` on the booking route, keyed per-user via `KeyResolver`. Needs Redis on `:6379` at runtime. |
+| ~~4~~ | ~~Dead Letter Topic~~ | **Done** — `DefaultErrorHandler` + `DeadLetterPublishingRecoverer` in both consumer services; DLT listeners log failures. |
+| ~~4~~ | ~~RabbitMQ email/SMS topic exchange~~ | **Done** — topic exchange `hospital.notifications` with email/SMS queues, `NotificationRouter` picks routing keys per event type. |
+| ~~4~~ | ~~Transactional Outbox~~ | **Done** — `OutboxEvent` JPA entity, atomic write inside `AppointmentService.@Transactional` methods, `@Scheduled` publisher. |
 | 5 | StepVerifier / WebTestClient tests | Easy to add once the contracts settle. |
 | 6 | Dockerfile per service + docker-compose | A whole separate engineering pass — multi-stage build, healthchecks, network, volumes. |
 | 7 | Zipkin distributed tracing | Needs `micrometer-tracing-bridge-brave` + `zipkin-reporter-brave` everywhere + a Zipkin container. |

@@ -12,13 +12,18 @@ import org.exalt.appointment.client.dto.PatientResponseDto;
 import org.exalt.appointment.dto.AppointmentDTO;
 import org.exalt.appointment.entity.Appointment;
 import org.exalt.appointment.enums.AppointmentStatus;
-import org.exalt.appointment.event.AppointmentEventProducer;
+import org.exalt.appointment.event.AppointmentEvent;
+import org.exalt.appointment.event.AppointmentTopics;
+import org.exalt.appointment.event.OutboxEventWriter;
 import org.exalt.appointment.exception.AppointmentNotFoundException;
 import org.exalt.appointment.repository.AppointmentRepository;
 import org.modelmapper.ModelMapper;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
 import java.util.List;
+import java.util.UUID;
 
 @Service
 @RequiredArgsConstructor
@@ -29,7 +34,7 @@ public class AppointmentService {
     private final DoctorClient doctorClient;
     private final PatientClient patientClient;
     private final ModelMapper modelMapper;
-    private final AppointmentEventProducer events;
+    private final OutboxEventWriter outbox;
 
     public List<AppointmentDTO> getAll() {
         return appointmentRepository.findAll().stream()
@@ -43,11 +48,9 @@ public class AppointmentService {
         return modelMapper.map(a, AppointmentDTO.class);
     }
 
+    @Transactional
     public AppointmentDTO book(AppointmentDTO dto) {
-        // Phase 3: cross-service calls are now wrapped in resilience patterns.
-        // - getDoctor:  CircuitBreaker + Bulkhead — if doctor-service is down or saturated,
-        //               fall back to a degraded DoctorResponseDto rather than failing booking.
-        // - getPatient: Retry — transient connection errors are retried up to 3x.
+        // Cross-service validation, wrapped in resilience patterns.
         getDoctor(dto.getDoctorId());
         getPatient(dto.getPatientId());
 
@@ -55,7 +58,32 @@ public class AppointmentService {
         a.setId(null);
         a.setStatus(AppointmentStatus.SCHEDULED);
         Appointment saved = appointmentRepository.save(a);
-        events.publishBooked(saved);
+        // Same transaction: write the outbox row. Either both commit or both
+        // roll back. The scheduled publisher pushes to Kafka asynchronously.
+        outbox.write(AppointmentTopics.BOOKED, "Appointment", saved.getId(),
+                eventOf(saved, "BOOKED"));
+        return modelMapper.map(saved, AppointmentDTO.class);
+    }
+
+    @Transactional
+    public AppointmentDTO cancel(Long id) {
+        Appointment a = appointmentRepository.findById(id)
+                .orElseThrow(() -> new AppointmentNotFoundException("Appointment not found: " + id));
+        a.setStatus(AppointmentStatus.CANCELLED);
+        Appointment saved = appointmentRepository.save(a);
+        outbox.write(AppointmentTopics.CANCELLED, "Appointment", saved.getId(),
+                eventOf(saved, "CANCELLED"));
+        return modelMapper.map(saved, AppointmentDTO.class);
+    }
+
+    @Transactional
+    public AppointmentDTO complete(Long id) {
+        Appointment a = appointmentRepository.findById(id)
+                .orElseThrow(() -> new AppointmentNotFoundException("Appointment not found: " + id));
+        a.setStatus(AppointmentStatus.COMPLETED);
+        Appointment saved = appointmentRepository.save(a);
+        outbox.write(AppointmentTopics.COMPLETED, "Appointment", saved.getId(),
+                eventOf(saved, "COMPLETED"));
         return modelMapper.map(saved, AppointmentDTO.class);
     }
 
@@ -77,21 +105,15 @@ public class AppointmentService {
         return patientClient.getPatientById(id);
     }
 
-    public AppointmentDTO cancel(Long id) {
-        Appointment a = appointmentRepository.findById(id)
-                .orElseThrow(() -> new AppointmentNotFoundException("Appointment not found: " + id));
-        a.setStatus(AppointmentStatus.CANCELLED);
-        Appointment saved = appointmentRepository.save(a);
-        events.publishCancelled(saved);
-        return modelMapper.map(saved, AppointmentDTO.class);
-    }
-
-    public AppointmentDTO complete(Long id) {
-        Appointment a = appointmentRepository.findById(id)
-                .orElseThrow(() -> new AppointmentNotFoundException("Appointment not found: " + id));
-        a.setStatus(AppointmentStatus.COMPLETED);
-        Appointment saved = appointmentRepository.save(a);
-        events.publishCompleted(saved);
-        return modelMapper.map(saved, AppointmentDTO.class);
+    private AppointmentEvent eventOf(Appointment a, String type) {
+        return new AppointmentEvent(
+                UUID.randomUUID().toString(),
+                type,
+                a.getId(),
+                a.getDoctorId(),
+                a.getPatientId(),
+                a.getAppointmentDate(),
+                a.getAppointmentTime(),
+                Instant.now());
     }
 }
